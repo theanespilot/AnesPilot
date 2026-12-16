@@ -6,7 +6,7 @@ import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWith
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, getDocs, setDoc, deleteDoc,
   onSnapshot, writeBatch } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { getStorage, ref, uploadBytes, getDownloadURL, deleteObject } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js';
-import { firebaseConfig, COORDINATOR_EMAILS } from '/clinical/firebase-config.js';
+import { firebaseConfig, COORDINATOR_EMAILS } from '/clinical/firebase-config.js?v=3';
 
 const BASE = '/clinical/';
 const ROLE = document.documentElement.dataset.role === 'coordinator' ? 'coordinator' : 'student';
