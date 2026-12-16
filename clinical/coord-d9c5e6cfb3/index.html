@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en" data-role="coordinator">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Coordinator · AnesPilot Clinical</title>
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#0B1E42">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AnesPilot Clinical">
+<link rel="apple-touch-icon" href="/assets/logo-600.png">
+<link rel="icon" href="/assets/logo-96.png">
+<link rel="stylesheet" href="/clinical/app.css">
+</head>
+<body>
+<header class="top"><div class="in">
+ <a class="brand" href="#home"><img src="/assets/logo-96.png" alt="" width="34" height="34" style="border-radius:9px"><span>Anes<b>Pilot</b> <span class="sub">Clinical</span></span></a>
+ <nav class="tabs" id="tabs" aria-label="Main"></nav>
+ <div class="who" id="who"></div>
+ <button class="bell" id="bell" type="button" aria-label="Alerts" data-act="go" data-to="alerts"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span class="dot" id="bellN" hidden></span></button>
+</div></header>
+<nav class="btm" id="btm" aria-label="Main"></nav>
+
+
+
+
+
+
+
+<main class="wrap" id="app" aria-live="polite">
+ <div class="empty" id="boot"><h2>Opening your clinical binder…</h2></div>
+</main>
+<div id="layer"></div>
+<script type="module" src="/clinical/app.js"></script>
+</body>
+</html>
