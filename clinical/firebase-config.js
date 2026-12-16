@@ -10,4 +10,4 @@ export const firebaseConfig = {
   measurementId: "G-Z9JCN0DM3T"
 };
 // Emails that get the coordinator view. Must match the list in firestore.rules and storage.rules.
-export const COORDINATOR_EMAILS = ["amauricio@westminsteru.edu"];
+export const COORDINATOR_EMAILS = ["amauricio@westminsteru.edu", "andrew.jf.hape@gmail.com"];
