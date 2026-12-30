@@ -128,3 +128,4 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;
 
 .brand .sub{font-weight:500;color:#C9D5EA;font-size:.9rem;margin-left:4px}
 [hidden]{display:none!important}
+.notebox{border-style:dashed}.notebox textarea{min-height:120px}

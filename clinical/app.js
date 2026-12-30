@@ -1,12 +1,12 @@
 // AnesPilot Clinical: Firebase layer. The app below talks to `S.db`, `S.assets` and `S.dl`;
 // these small adapters give them the same shape on top of Firebase Auth, Firestore and Storage.
-import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail,
-  sendEmailVerification, signOut, updateProfile } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+import { initializeApp, getApps } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+import { getAuth, initializeAuth, inMemoryPersistence, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
+  signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, getDocs, setDoc, deleteDoc,
   onSnapshot, writeBatch } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { getStorage, ref, uploadBytes, getDownloadURL, deleteObject } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js';
-import { firebaseConfig, COORDINATOR_EMAILS } from '/clinical/firebase-config.js';
+import { firebaseConfig, COORDINATORS, STUDENT_DOMAIN } from '/clinical/firebase-config.js?v=4';
 
 const BASE = '/clinical/';
 const ROLE = document.documentElement.dataset.role === 'coordinator' ? 'coordinator' : 'student';
@@ -31,7 +31,24 @@ const FDB = {
     onSnapshot: (cb, err) => onSnapshot(doc(F, p), s => cb(wrapDoc(s)), err)
   })
 };
-const isCoordinator = u => !!u && !!u.email && COORDINATOR_EMAILS.map(e => e.toLowerCase()).includes(u.email.toLowerCase());
+const COORD_EMAILS = COORDINATORS.map(c => c.email.toLowerCase());
+const isCoordinator = u => !!u && !!u.email && COORD_EMAILS.includes(u.email.toLowerCase());
+const coordName = u => COORDINATORS.find(c => c.email.toLowerCase() === String(u?.email || '').toLowerCase())?.name || 'Coordinator';
+/* Students sign in with a student ID and a 6-digit PIN. Each ID + PIN pair is its own internal account,
+   so the coordinator can create accounts without anyone needing an email address. */
+const normId = v => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+const studentEmail = (id, pin) => `s-${normId(id).toLowerCase()}-${pin}@${STUDENT_DOMAIN}`;
+const studentPw = (id, pin) => `wmc:${normId(id)}:${pin}`;
+const newPin = () => { const a = new Uint32Array(1); crypto.getRandomValues(a); return String(a[0] % 1000000).padStart(6, '0'); };
+let enrollAuth = null;
+async function enrollStudent(id, pin){
+  // A second, in-memory Firebase instance creates the student's account without signing the coordinator out.
+  if (!enrollAuth) { const app2 = getApps().find(a => a.name === 'enroll') || initializeApp(firebaseConfig, 'enroll'); try { enrollAuth = initializeAuth(app2, {persistence: inMemoryPersistence}); } catch (e) { enrollAuth = getAuth(app2); } }
+  let cred;
+  try { cred = await createUserWithEmailAndPassword(enrollAuth, studentEmail(id, pin), studentPw(id, pin)); }
+  catch (e) { if (e?.code !== 'auth/email-already-in-use') throw e; cred = await signInWithEmailAndPassword(enrollAuth, studentEmail(id, pin), studentPw(id, pin)); }
+  const uid = cred.user.uid; await signOut(enrollAuth).catch(() => {}); return uid;
+}
 const safeName = n => String(n || 'file').replace(/[^\w.\- ]+/g, '_').slice(0, 80);
 const FB = {
   auth, F,
@@ -108,7 +125,7 @@ const svg = k => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" str
 
 /* ---------------- state ---------------- */
 const S = {db:null, user:null, assets:null, dl:null, uid:null, admin:false, mode:'student', ready:false,
-  sites:{}, base:[], guides:[], forms:[], exemptions:[], notes:{}, roster:[], people:{}, studs:{},
+  sites:{}, base:[], guides:[], forms:[], exemptions:[], notes:{}, home:null, drafts:{}, roster:[], people:{}, studs:{},
   my:{profile:null, assigns:[], files:[], checks:{}, reviews:{}}, loaded:{}};
 const subs = [];
 
@@ -248,19 +265,21 @@ function siteInfo(s, opts = {}){
    s.parking?.length ? sec('Parking', `<ul class="prose">${lines(s.parking)}</ul>`) : '',
    ...(s.extra||[]).map(x => sec(esc(x.title), `<ul class="prose">${lines(x.items)}</ul>`)),
    s.docs?.length ? sec('Forms and documents', docLinks(s.docs)) : '',
-   S.mode === 'admin' && S.notes[s.id] ? `<div class="card" style="border-style:dashed"><h2>Notes for Angela</h2><div class="prose">${md(S.notes[s.id])}</div><p class="sm muted">Only coordinators see this.</p></div>` : ''
+   S.mode === 'admin' && !opts.noNote ? siteNoteBox(s.id, 'Site notes') : ''
   ].join('');
 }
+/* coordinator-only notes: a draft lives in S.drafts until saved, so live updates don't wipe what's being typed */
+function noteBox(key, saved, title, hint, rows){
+  const v = S.drafts[key] ?? saved ?? '', dirty = key in S.drafts && S.drafts[key] !== (saved ?? '');
+  return `<div class="card notebox"><h2>${title}</h2><textarea data-draft="${esc(key)}" rows="${rows||5}" placeholder="Type notes here…" aria-label="${esc(title)}">${esc(v)}</textarea>
+   <div class="row" style="margin-top:8px"><button class="btn sm pri" type="button" data-act="savedraft" data-key="${esc(key)}">Save notes</button><span class="sm muted" data-dirty="${esc(key)}">${dirty ? 'Unsaved changes' : esc(hint || '')}</span></div></div>`;
+}
+const siteNoteBox = (siteId, title) => noteBox('site:' + siteId, S.notes[siteId], title, 'Only coordinators see this. The same note shows on the site page and in every assignment to this site.');
 function licenseChip(s){ return s.anyState ? '<span class="chip">Any-state RN license</span>' : s.compact ? '<span class="chip info">Compact RN license OK</span>' : `<span class="chip warn">${esc(STATES[s.state]||s.state)} RN license required</span>`; }
 
 /* ---------------- student: join ---------------- */
 function vJoin(){
-  return `<div class="hero"><div><span class="pill">Westminster DNP-NA</span><h1>Welcome to WM Clinical Pilot</h1><p class="lead">Your clinical assignments, credentialing checklists, deadlines and uploads in one place. Enter the invite code from Angela to connect your account.</p></div></div>
-  <form class="card" data-form="join" style="max-width:560px"><h2>Join your class</h2>
-   <div style="display:grid;gap:12px"><label class="f">Invite code<input type="text" name="code" required autocomplete="off" placeholder="e.g. K7P2QX" style="text-transform:uppercase"></label>
-   <label class="f">Your full name<input type="text" name="name" required autocomplete="name"></label>
-   <button class="btn pri" type="submit">Connect</button>
-   <p class="sm muted">Don't have a code? Ask Angela to add you to the roster. You can still browse <a href="#sites">sites</a>, <a href="#forms">forms</a> and <a href="#guides">guides</a>.</p></div></form>`;
+  return `<div class="card empty"><h2>Student preview</h2><p>This view shows what students see. Your coordinator account has no student record, so checklists and uploads are empty here. You can still browse <a href="#sites">sites</a>, <a href="#forms">forms</a> and <a href="#guides">guides</a>.</p></div>`;
 }
 
 /* ---------------- student: home ---------------- */
@@ -433,11 +452,12 @@ function vMore(){
   const L = (h,t,s) => `<a class="sitecard" href="#${h}"><h3>${t}</h3><p class="c">${s}</p></a>`;
   const stu = [L('prefs','Site preferences','Rank where you\'d like to go.'), L('exemptions','Exemption forms','Upload waivers and exemptions to Angela.'), L('alerts','Alerts','Deadlines, changes requested and new assignments.')];
   const adm = [L('prefs','Preferences summary','Every student\'s ranked sites.'), L('content-base','Edit general credentials','The base checklist every student keeps.'), L('content-guides','Edit guides','Orientation, guidelines and credentialing guides.'), L('content-forms','Edit forms','ACP, daily eval and other downloads.'), L('content-exemptions','Edit exemption forms','Forms students can submit.')];
-  return `<h1>More</h1><div class="grid">${(S.mode==='admin'?adm:stu).join('')}${L('forms','Forms','ACP, daily evaluation, objectives, handbook.')}${L('guides','Guides','Clinical guidelines, orientation, credentialing.')}</div>`;
+  return `<h1>More</h1><div class="grid">${(S.mode==='admin'?adm:stu).join('')}${L('forms','Forms','ACP, daily evaluation, objectives, handbook.')}${L('guides','Guides','Clinical guidelines, orientation, credentialing.')}</div>
+   ${S.admin ? `<div class="card" style="margin-top:16px"><div class="row"><div class="sp"><h2 style="margin:0">Your coordinator code</h2><p class="sm muted">Signed in as ${esc(coordName(auth.currentUser))}.</p></div><button class="btn" type="button" data-act="chgcode">Change my code</button></div></div>` : ''}`;
 }
 
 /* ---------------- admin: dashboard ---------------- */
-function studRows(){ return S.roster.map(r => { const uid = Object.keys(S.people).find(u => S.people[u].code === r.code); return {r, uid, d: uid && S.studs[uid]}; }); }
+function studRows(){ return S.roster.map(r => ({r, uid: r.uid || null, d: r.uid && S.studs[r.uid]})); }
 function reviewQueue(){
   const out = [];
   for (const {r, uid, d} of studRows()) {
@@ -461,10 +481,11 @@ function vAdminHome(){
   const rows = studRows(), q = reviewQueue();
   let overdue = 0, active = 0;
   for (const {d} of rows) if (d) for (const a of d.assigns) { if (!a.end || daysTo(a.end) >= 0) active++; for (const it of a.items||[]) if (it.who !== 'a' && statusOf(d, a.id+'__'+it.stepId, it) === 'overdue') overdue++; }
-  const joined = rows.filter(x => x.uid).length;
-  return `<section class="hero"><div><span class="pill">Coordinator</span><h1>${q.length ? `${q.length} submission${q.length>1?'s':''} to review` : 'All caught up'}</h1><p class="lead">${rows.length} students on the roster · ${joined} connected · ${active} active assignment${active===1?'':'s'}</p>
+  const joined = rows.filter(x => x.uid && S.people[x.uid]).length;
+  return `<section class="hero"><div><span class="pill">Coordinator</span><h1>${q.length ? `${q.length} submission${q.length>1?'s':''} to review` : 'All caught up'}</h1><p class="lead">${rows.length} students on the roster · ${joined} signed in · ${active} active assignment${active===1?'':'s'}</p>
     <div class="row" style="margin-top:12px"><a class="btn pri" href="#review">Review submissions</a><a class="btn" href="#students">Students</a></div></div>
     <div class="next"><div class="big" style="color:${overdue?'#F07186':'#fff'}">${overdue}</div><div><div style="color:#fff;font-weight:600">overdue items</div><div class="lbl">across all students</div></div></div></section>
+   ${noteBox('home', S.home?.text, 'My notes', S.home?.at ? 'Last saved ' + new Date(S.home.at).toLocaleString() : 'Private to coordinators.', 6)}
    ${!Object.keys(S.sites).length ? `<div class="card"><h2>Load the starter content</h2><p class="muted">No clinical sites yet. Choose the <b>clinical-starter-content.json</b> file to load all sites, credentialing checklists, guides, forms and your private notes.</p><label class="btn pri up">Choose starter file<input type="file" data-import="1" accept="application/json,.json"></label></div>` : ''}
    ${q.length ? `<div class="card"><h2>Latest submissions</h2>${q.slice(0,8).map(x => `<p><a href="#student-${esc(x.r.id)}">${esc(x.r.name)}</a> · ${esc(labelFor(x.d, x.key))} <span class="muted sm">${new Date(x.last).toLocaleString()}</span></p>`).join('')}</div>` : ''}
    <div class="card"><div class="row"><h2 class="sp" style="margin:0">Students</h2><a class="btn sm" href="#students">Manage roster</a></div>${rosterTable(rows)}</div>`;
@@ -475,28 +496,28 @@ function rosterTable(rows){
     const a = d && [...d.assigns].sort((x,y) => x.start.localeCompare(y.start)).find(x => !x.end || daysTo(x.end) >= 0);
     const pr = a ? progress(d, a) : null; let od = 0;
     if (d) for (const x of d.assigns) for (const it of x.items||[]) if (it.who !== 'a' && statusOf(d, x.id+'__'+it.stepId, it) === 'overdue') od++;
-    return `<tr><td><a href="#student-${esc(r.id)}">${esc(r.name)}</a><div class="sm muted">${esc(r.cohort||'')}</div></td><td>${uid ? '<span class="chip ok">Connected</span>' : `<span class="chip">Code ${esc(r.code)}</span>`}</td><td>${a ? esc(S.sites[a.siteId]?.city || '') + ' · ' + fmt(a.start) : '<span class="muted">—</span>'}</td><td>${pr ? `<div class="bar" style="min-width:90px"><i style="width:${pr.pct}%"></i></div><span class="sm muted">${pr.done}/${pr.total}</span>` : ''}</td><td>${od ? `<span class="chip bad">${od}</span>` : ''}</td></tr>`; }).join('')}</tbody></table></div>`;
+    return `<tr><td><a href="#student-${esc(r.id)}">${esc(r.name)}</a><div class="sm muted">${esc(r.cohort||'')}</div></td><td>${!uid ? '<span class="chip warn">Old invite: re-add</span>' : S.people[uid] ? '<span class="chip ok">Signed in</span>' : '<span class="chip">Not signed in yet</span>'}</td><td>${a ? esc(S.sites[a.siteId]?.city || '') + ' · ' + fmt(a.start) : '<span class="muted">—</span>'}</td><td>${pr ? `<div class="bar" style="min-width:90px"><i style="width:${pr.pct}%"></i></div><span class="sm muted">${pr.done}/${pr.total}</span>` : ''}</td><td>${od ? `<span class="chip bad">${od}</span>` : ''}</td></tr>`; }).join('')}</tbody></table></div>`;
 }
 function vStudents(){
   return `<h1>Students</h1>
    <form class="card" data-form="addstudent"><h2>Add a student</h2><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr))">
-    <label class="f">Full name<input type="text" name="name" required></label><label class="f">School email<input type="email" name="email"></label><label class="f">Class / cohort<input type="text" name="cohort" placeholder="Class of 2027"></label></div>
-    <div class="row" style="margin-top:12px"><button class="btn pri" type="submit">Add and create invite code</button><span class="sm muted">Send the student their code; they enter it the first time they open the app.</span></div></form>
+    <label class="f">Full name<input type="text" name="name" required></label><label class="f">Student ID<input type="text" name="sid" required autocomplete="off" inputmode="text"></label><label class="f">Class / cohort<input type="text" name="cohort" placeholder="Class of 2027"></label></div>
+    <div class="row" style="margin-top:12px"><button class="btn pri" type="submit">Add student and make PIN</button><span class="sm muted">The app makes a 6-digit PIN. Give the student their ID and PIN; that's all they need to sign in.</span></div></form>
    <div class="card">${rosterTable(studRows())}</div>
-   <p class="sm muted">Students sign up at <b>anespilot.com/clinical</b> with their invite code, school email and a password.</p>`;
+   <p class="sm muted">Students sign in at <b>anespilot.com/clinical</b> with their student ID and PIN. Open a student to see their PIN again.</p>`;
 }
 function vStudent(id){
   const r = S.roster.find(x => x.id === id); if (!r) return '<div class="card empty">Student not found.</div>';
-  const uid = Object.keys(S.people).find(u => S.people[u].code === r.code), d = uid && S.studs[uid], p = uid && S.people[uid];
+  const uid = r.uid || null, d = uid && S.studs[uid], p = uid && S.people[uid];
   if (uid && !d) loadStudent(uid);
   const prefs = p?.prefs;
   return `<p class="sm"><a href="#students">Students</a></p><div class="row"><h1 class="sp">${esc(r.name)}</h1>${uid ? `<a class="btn pri" href="#assign-${esc(r.id)}">Assign a site</a>` : ''}<button class="btn danger sm" type="button" data-act="rmstudent" data-rid="${esc(r.id)}">Remove</button></div>
-   <div class="row" style="margin-bottom:14px">${uid ? '<span class="chip ok">Connected</span>' : `<span class="chip warn">Not connected yet</span>`}<span class="chip">Invite code <b>${esc(r.code)}</b></span>${r.email ? `<span class="chip">${esc(r.email)}</span>` : ''}${r.cohort ? `<span class="chip">${esc(r.cohort)}</span>` : ''}</div>
-   ${!uid ? `<div class="banner warn"><div><b>Waiting for ${esc(r.name)} to connect</b><span class="sm">Send them invite code ${esc(r.code)} and the link anespilot.com/clinical. You can assign a site once they connect.</span></div></div>` : ''}
+   <div class="row" style="margin-bottom:14px">${!uid ? '<span class="chip warn">Added with an old invite code</span>' : p ? '<span class="chip ok">Signed in</span>' : '<span class="chip">Not signed in yet</span>'}${r.studentId ? `<span class="chip">Student ID <b>${esc(r.studentId)}</b></span><span class="chip">PIN <b>${esc(r.pin)}</b></span>` : ''}${r.cohort ? `<span class="chip">${esc(r.cohort)}</span>` : ''}</div>
+   ${!uid ? `<div class="banner warn"><div><b>This student was added before sign-in changed</b><span class="sm">Remove them and add them again with their student ID to make a PIN.</span></div></div>` : !p ? `<div class="banner"><div><b>${esc(r.name)} hasn't signed in yet</b><span class="sm">Give them the link anespilot.com/clinical, student ID ${esc(r.studentId)} and PIN ${esc(r.pin)}. You can assign a site now; it'll be waiting when they sign in.</span></div></div>` : ''}
    ${prefs?.list?.length ? `<div class="card"><h2>Site preferences</h2><ol>${prefs.list.map(s => `<li>${esc(S.sites[s] ? S.sites[s].city + ': ' + S.sites[s].name : s)}</li>`).join('')}</ol>${prefs.note ? `<p class="sm"><b>Note:</b> ${esc(prefs.note)}</p>` : ''}<p class="sm muted">Sent ${new Date(prefs.at).toLocaleString()}</p></div>` : uid ? '<div class="card"><h2>Site preferences</h2><p class="muted">Not sent yet.</p></div>' : ''}
    ${d ? d.assigns.map(a => { const s = S.sites[a.siteId] || {name:'Site removed'}; const pr = progress(d, a);
      return `<div class="card"><div class="row"><div class="sp"><h2 style="margin:0">${esc(s.name)}</h2><span class="sm muted">${fmt(a.start)}${a.end ? ' – ' + fmt(a.end) : ''} · ${pr.done}/${pr.total} submitted</span></div><a class="btn sm" href="#assign-${esc(r.id)}-${esc(a.id)}">Edit dates</a><button class="btn sm danger" type="button" data-act="rmassign" data-uid="${esc(uid)}" data-aid="${esc(a.id)}">Delete</button></div>
-       <div class="bar" style="margin:10px 0"><i style="width:${pr.pct}%"></i></div>${checklist(d, a, uid, false)}</div>`; }).join('') : ''}
+       <div class="bar" style="margin:10px 0"><i style="width:${pr.pct}%"></i></div>${checklist(d, a, uid, false)}</div>${S.sites[a.siteId] ? siteNoteBox(a.siteId, 'Site notes: ' + esc(s.city || s.name)) : ''}`; }).join('') : ''}
    ${d ? `<div class="card"><h2>General credentials</h2>${credList(d, uid, false)}</div>` : ''}
    ${d ? (() => { const ex = d.files.filter(f => f.key.startsWith('ex__')); return ex.length ? `<div class="card"><h2>Exemption forms</h2>${[...new Set(ex.map(f => f.key))].map(k => `<h3>${esc(labelFor(d,k))}</h3>${chip(statusOf(d,k,{upload:true}))}<div class="files">${ex.filter(f => f.key===k).map(f => fileRow(f, uid, false)).join('')}</div>${reviewCtl(uid, k, statusOf(d,k,{upload:true}))}`).join('<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">')}</div>` : ''; })() : ''}`;
 }
@@ -519,7 +540,7 @@ function vPrefsSummary(){
 function vAssignForm(id){
   const [ridv, aid] = id.split('-');
   const r = S.roster.find(x => x.id === ridv); if (!r) return '<div class="card empty">Student not found.</div>';
-  const uid = Object.keys(S.people).find(u => S.people[u].code === r.code), d = uid && S.studs[uid];
+  const uid = r.uid || null, d = uid && S.studs[uid];
   const a = aid && d ? d.assigns.find(x => x.id === aid) : null;
   const f = S.af && S.af.rid === ridv && S.af.aid === (aid||'') ? S.af : (S.af = {rid:ridv, aid:aid||'', siteId:a?.siteId||'', start:a?.start||'', end:a?.end||'', note:a?.note||'', items:a ? a.items.map(i => ({...i, on:true})) : []});
   const s = S.sites[f.siteId];
@@ -533,7 +554,8 @@ function vAssignForm(id){
     ${s && f.start ? `<h2 style="margin-top:20px">Deadlines</h2><p class="sm muted">Each due date starts from the site's timing. Change any date, untick items that don't apply, or add your own.</p>
      <div class="scroll"><table class="stack"><thead><tr><th>Include</th><th>Item</th><th>Who</th><th>Due</th></tr></thead><tbody>${f.items.map((it,i) => `<tr><td><input type="checkbox" data-afi="${i}" data-k="on" ${it.on?'checked':''} aria-label="Include ${esc(it.title)}" style="width:22px;height:22px"></td><td>${it.stepId.startsWith('c-') ? `<input type="text" data-afi="${i}" data-k="title" value="${esc(it.title)}">` : esc(it.title)}</td><td>${it.who==='a'?'Angela':'Student'}${it.upload?' · upload':''}</td><td><input type="date" data-afi="${i}" data-k="due" value="${esc(it.due||'')}"></td></tr>`).join('')}</tbody></table></div>
      <div class="row" style="margin-top:10px"><button class="btn sm" type="button" data-act="afadd">Add custom item</button>${a ? `<button class="btn sm ghost" type="button" data-act="afreset">Recalculate dates from start</button>` : ''}</div>` : '<p class="muted" style="margin-top:14px">Choose a site and a start date to build the checklist.</p>'}
-    <div class="row" style="margin-top:18px"><button class="btn pri" type="button" data-act="afsave" ${s && f.start && uid ? '' : 'disabled'}>${a ? 'Save changes' : 'Assign and notify student'}</button><a class="btn ghost" href="#student-${esc(r.id)}">Cancel</a></div></div>`;
+    <div class="row" style="margin-top:18px"><button class="btn pri" type="button" data-act="afsave" ${s && f.start && uid ? '' : 'disabled'}>${a ? 'Save changes' : 'Assign and notify student'}</button><a class="btn ghost" href="#student-${esc(r.id)}">Cancel</a></div></div>
+   ${s ? siteNoteBox(s.id, 'Site notes: ' + esc(s.city || s.name)) : ''}`;
 }
 
 /* ---------------- admin: edit site ---------------- */
@@ -661,13 +683,30 @@ document.addEventListener('click', async e => {
       $('#revGo').onclick = async () => { await save(`review/${D.uid}/items/${D.key}`, {status:'revision', note: $('#revNote').value.trim(), at:Date.now()}); $('#layer').innerHTML = ''; await loadStudent(D.uid); render(true); toast('Sent to student'); };
       return;
     }
-    if (act === 'rmstudent') { if (!await confirmBox('Remove this student from the roster? Their uploads stay stored.')) return; const rr = S.roster.find(x => x.id === D.rid); await del('roster/' + D.rid); if (rr?.code) await del('invites/' + rr.code).catch(()=>{}); location.hash = 'students'; return; }
+    if (act === 'rmstudent') { if (!await confirmBox('Remove this student? They will no longer be able to sign in. Their uploads stay stored.')) return; const rr = S.roster.find(x => x.id === D.rid); await del('roster/' + D.rid); if (rr?.uid) await del('members/' + rr.uid).catch(()=>{}); location.hash = 'students'; return; }
+    if (act === 'savedraft') {
+      const k = D.key; if (!(k in S.drafts)) return toast('No changes to save.');
+      const val = String(S.drafts[k]).replace(/\s+$/, '');
+      if (k === 'home') { const doc = {text: val, at: Date.now()}; await save('admin/home', doc); S.home = doc; }
+      else if (k.startsWith('site:')) { const sid = k.slice(5), notes = {...S.notes}; if (val.trim()) notes[sid] = val; else delete notes[sid]; await save('admin/notes', {notes}); S.notes = notes; }
+      delete S.drafts[k]; toast('Notes saved'); render(true); return;
+    }
+    if (act === 'chgcode') {
+      modal(`<h2>Change my code</h2><div style="display:grid;gap:10px"><label class="f">Current code<input type="password" id="ccOld" autocomplete="current-password"></label><label class="f">New code (at least 8 characters)<input type="password" id="ccNew" autocomplete="new-password"></label><label class="f">New code again<input type="password" id="ccNew2" autocomplete="new-password"></label></div><div class="row" style="margin-top:12px"><button class="btn pri" type="button" id="ccGo">Change code</button><button class="btn ghost" type="button" data-act="close">Cancel</button></div>`);
+      $('#ccGo').onclick = async () => {
+        const o = $('#ccOld').value, n = $('#ccNew').value;
+        if (n.length < 8) return toast('Use at least 8 characters.'); if (n !== $('#ccNew2').value) return toast('The new codes don\'t match.');
+        try { await reauthenticateWithCredential(auth.currentUser, EmailAuthProvider.credential(auth.currentUser.email, o)); await updatePassword(auth.currentUser, n); $('#layer').innerHTML = ''; toast('Code changed. Use the new code next time.'); }
+        catch (err) { toast(err?.code === 'auth/invalid-credential' || err?.code === 'auth/wrong-password' ? 'The current code is incorrect.' : authErr(err)); }
+      };
+      return;
+    }
     if (act === 'rmassign') { if (!await confirmBox('Delete this assignment and its deadlines? Uploaded files stay in the student\'s record.')) return; await del(`assign/${D.uid}/list/${D.aid}`); await loadStudent(D.uid); render(true); return; }
     /* assignment form */
     if (act === 'afadd') { S.af.items.push({stepId:'c-'+rid(), title:'New item', who:'s', upload:true, due:S.af.start, on:true}); render(true); return; }
     if (act === 'afreset') { const s = S.sites[S.af.siteId]; S.af.items = S.af.items.map(it => { const st = s?.steps.find(x => x.id === it.stepId); return st ? {...it, due:addDays(S.af.start, -st.days)} : it; }); render(true); return; }
     if (act === 'afsave') {
-      const f = S.af, r = S.roster.find(x => x.id === f.rid), uid = Object.keys(S.people).find(u => S.people[u].code === r.code);
+      const f = S.af, r = S.roster.find(x => x.id === f.rid), uid = r?.uid; if (!uid) return toast('Re-add this student with their student ID first.');
       const aid = f.aid || rid(), old = f.aid && S.studs[uid]?.assigns.find(x => x.id === f.aid);
       const doc = {id:aid, siteId:f.siteId, start:f.start, end:f.end||'', note:f.note||'', createdAt: old?.createdAt || Date.now(), updatedAt: Date.now(),
         items: f.items.filter(i => i.on).map(({on, ...i}) => { const st = stepOf(f.siteId, i.stepId); return st ? {...i, title: st.title} : {...i, detail: i.detail || ''}; })};
@@ -709,6 +748,7 @@ function confirmBox(msg){ return new Promise(res => { modal(`<p>${esc(msg)}</p><
 document.addEventListener('input', e => {
   const t = e.target, D = t.dataset;
   if (D.act === 'siteq') { S.siteQ = t.value; const pos = t.selectionStart; render(true); requestAnimationFrame(() => { const i = document.querySelector('[data-act=siteq]'); if (i) { i.focus(); i.setSelectionRange(pos,pos); } }); return; }
+  if (D.draft !== undefined) { S.drafts[D.draft] = t.value; document.querySelectorAll('[data-draft]').forEach(x => { if (x !== t && x.dataset.draft === D.draft) x.value = t.value; }); document.querySelectorAll('[data-dirty]').forEach(x => { if (x.dataset.dirty === D.draft) x.textContent = 'Unsaved changes'; }); return; }
   if (D.es && S.es) { if (D.es === '__note') S.es.note = t.value; else if (D.list) S.es.s[D.es] = t.value.split('\n').map(x => x.trim()).filter(Boolean); else if (D.es !== 'lic') S.es.s[D.es] = t.value; }
   if (D.st && S.es) { const st = S.es.s.steps[+D.st]; st[D.k] = D.k === 'days' ? Number(t.value) : t.type === 'checkbox' ? t.checked : t.value; }
   if (D.doc && S.es) S.es.s.docs[+D.doc].label = t.value;
@@ -742,20 +782,23 @@ document.addEventListener('submit', async e => {
   const f = e.target, kind = f.dataset.form; if (!kind) return; e.preventDefault();
   const v = Object.fromEntries(new FormData(f));
   try {
-    if (kind === 'join') {
-      const code = String(v.code).trim().toUpperCase();
-      if (!/^[A-Z0-9]{4,10}$/.test(code)) return toast('Check the code and try again.');
-      try { await save('people/' + S.uid, {code, name: String(v.name).trim(), joinedAt: Date.now(), seen:{}}); } catch(e) { return toast('That invite code wasn\'t found. Check it with Angela.'); }
-      toast('Connected. Welcome!'); return;
-    }
     if (kind === 'prefs') {
       const list = [0,1,2,3,4].map(i => v['p'+i]).filter(Boolean).filter((x,i,a) => a.indexOf(x) === i);
       await save('people/' + S.uid, {...S.my.profile, prefs:{list, note:String(v.note||'').trim(), at:Date.now()}}); toast('Sent to Angela'); return;
     }
     if (kind === 'addstudent') {
-      const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let code = ''; for (let i = 0; i < 6; i++) code += abc[Math.floor(Math.random()*abc.length)];
-      const id = rid(); await save('roster/' + id, {id, name:String(v.name).trim(), email:String(v.email||'').trim(), cohort:String(v.cohort||'').trim(), code, createdAt:Date.now()}); await save('invites/' + code, {rid:id, createdAt:Date.now()});
-      f.reset(); toast(`Added. Invite code: ${code}`); return;
+      const name = String(v.name).trim(), sidRaw = String(v.sid || '').trim(), sid = normId(sidRaw);
+      if (!name || sid.length < 3) return toast('Enter the student\'s name and student ID.');
+      if (S.roster.some(x => x.studentId && normId(x.studentId) === sid)) return toast('A student with that ID is already on the roster.');
+      const btn = f.querySelector('button[type=submit]'); btn.disabled = true; toast('Adding student…');
+      try {
+        const pin = newPin(), uid = await enrollStudent(sid, pin), id = rid();
+        await save('members/' + uid, {rid: id, name, studentId: sid, at: Date.now()});
+        await save('roster/' + id, {id, name, studentId: sid, pin, uid, cohort: String(v.cohort||'').trim(), createdAt: Date.now()});
+        f.reset();
+        modal(`<h2>${esc(name)} is added</h2><p>Give them these to sign in at <b>anespilot.com/clinical</b>:</p><div class="card" style="margin:10px 0"><p style="margin:0">Student ID: <b>${esc(sid)}</b></p><p style="margin:0">PIN: <b style="font-size:1.3em;letter-spacing:.1em">${pin}</b></p></div><p class="sm muted">You can see this PIN again any time on the student's page.</p><div class="row"><button class="btn pri" type="button" data-act="close">Done</button></div>`);
+      } finally { btn.disabled = false; }
+      return;
     }
   } catch(err) { console.error(err); toast(err?.message || 'Could not save. Check your connection.'); }
 });
@@ -791,7 +834,10 @@ async function loadStudent(uid){
 async function loadAll(){ await Promise.all(Object.keys(S.people).map(loadStudent)); }
 async function startAdmin(){
   try { const n = await S.db.doc('admin/notes').get(); S.notes = snapData(n)?.notes || {}; } catch(e) {}
-  listen(S.db.collection('roster'), q => { S.roster = q.docs.map(d => ({id:d.id, ...d.data()})).sort((a,b) => a.name.localeCompare(b.name)); render(); });
+  try { S.home = snapData(await S.db.doc('admin/home').get()); } catch(e) {}
+  listen(S.db.doc('admin/notes'), d => { S.notes = snapData(d)?.notes || {}; render(); });
+  listen(S.db.doc('admin/home'), d => { S.home = snapData(d); render(); });
+  listen(S.db.collection('roster'), q => { S.roster = q.docs.map(d => ({id:d.id, ...d.data()})).sort((a,b) => a.name.localeCompare(b.name)); for (const r of S.roster) if (r.uid && !S.studs[r.uid]) loadStudent(r.uid); render(); });
   listen(S.db.collection('people'), q => { const before = new Set(Object.keys(S.people)); S.people = Object.fromEntries(q.docs.map(d => [d.id, d.data()])); for (const u of Object.keys(S.people)) { if (!before.has(u) || S.studs[u]) loadStudent(u); } render(); });
   setInterval(() => { if (document.visibilityState === 'visible' && S.mode === 'admin') loadAll(); }, 90000);
 }
@@ -800,49 +846,61 @@ async function startAdmin(){
 
 /* ---------------- sign-in ---------------- */
 let authView = 'signin';
+const pwStyle = 'style="width:100%;min-height:44px;font-size:16px;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)"';
 function vAuth(msg){
   const coord = ROLE === 'coordinator';
   const head = `<section class="hero"><div><span class="pill">${coord ? 'Clinical coordinator' : 'Westminster DNP-NA'}</span><h1>${coord ? 'Coordinator sign-in' : 'AnesPilot Clinical'}</h1><p class="lead">${coord ? 'Manage your roster, assign clinical sites and review student credentialing.' : 'Your clinical assignments, credentialing checklists, deadlines and uploads in one place.'}</p></div></section>`;
   const note = msg ? `<div class="banner ${msg.cls||''}"><div><b>${esc(msg.t)}</b>${msg.s ? `<span class="sm">${esc(msg.s)}</span>` : ''}</div></div>` : '';
   let form = '';
-  if (authView === 'signin') form = `<form class="card" data-auth="signin" style="max-width:520px"><h2>Sign in</h2><div style="display:grid;gap:12px">
-     <label class="f">Email<input type="email" name="email" required autocomplete="email"></label>
-     <label class="f">Password<input type="password" name="pw" required autocomplete="current-password" style="width:100%;min-height:44px;font-size:16px;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)"></label>
+  if (coord && authView === 'signin') form = `<form class="card" data-auth="coord" style="max-width:480px"><h2>Enter your code</h2><div style="display:grid;gap:12px">
+     <label class="f">Coordinator code<input type="password" name="code" required autocomplete="current-password" ${pwStyle}></label>
      <button class="btn pri" type="submit">Sign in</button>
-     <div class="row sm"><a href="#" data-authview="signup">${coord ? 'Create your coordinator account' : 'New here? Create an account with your invite code'}</a><span class="sp"></span><a href="#" data-authview="reset">Forgot password?</a></div></div></form>`;
-  if (authView === 'signup') form = `<form class="card" data-auth="signup" style="max-width:520px"><h2>${coord ? 'Create coordinator account' : 'Create your account'}</h2><div style="display:grid;gap:12px">
-     ${coord ? '' : `<label class="f">Invite code from Angela<input type="text" name="code" required autocomplete="off" placeholder="e.g. K7P2QX" style="text-transform:uppercase"></label><label class="f">Full name<input type="text" name="name" required autocomplete="name"></label>`}
-     <label class="f">${coord ? 'Your school email' : 'School email'}<input type="email" name="email" required autocomplete="email"></label>
-     <label class="f">Password (at least 8 characters)<input type="password" name="pw" required minlength="8" autocomplete="new-password" style="width:100%;min-height:44px;font-size:16px;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)"></label>
-     <button class="btn pri" type="submit">Create account</button>
-     <div class="row sm"><a href="#" data-authview="signin">I already have an account</a></div></div></form>`;
-  if (authView === 'reset') form = `<form class="card" data-auth="reset" style="max-width:520px"><h2>Reset your password</h2><div style="display:grid;gap:12px">
-     <label class="f">Email<input type="email" name="email" required autocomplete="email"></label><button class="btn pri" type="submit">Send reset link</button>
+     <div class="row sm"><span class="muted">Forgot your code? Ask the site administrator to reset it.</span><span class="sp"></span><a href="#" data-authview="setup">First-time setup</a></div></div></form>`;
+  if (coord && authView === 'setup') form = `<form class="card" data-auth="setup" style="max-width:480px"><h2>Set up a coordinator code</h2><div style="display:grid;gap:12px">
+     <p class="sm muted" style="margin:0">Each person sets their code once. After that, they sign in with the code alone, and can change it under More.</p>
+     <label class="f">Who is this code for?<select name="who">${COORDINATORS.map((c, i) => `<option value="${i}">${esc(c.name)}</option>`).join('')}</select></label>
+     <label class="f">Choose a code (at least 8 characters)<input type="password" name="code" required minlength="8" autocomplete="new-password" ${pwStyle}></label>
+     <label class="f">Type it again<input type="password" name="code2" required minlength="8" autocomplete="new-password" ${pwStyle}></label>
+     <button class="btn pri" type="submit">Save code and sign in</button>
      <div class="row sm"><a href="#" data-authview="signin">Back to sign in</a></div></div></form>`;
+  if (!coord) form = `<form class="card" data-auth="student" style="max-width:480px"><h2>Sign in</h2><div style="display:grid;gap:12px">
+     <label class="f">Student ID<input type="text" name="sid" required autocomplete="username" autocapitalize="characters" spellcheck="false"></label>
+     <label class="f">PIN<input type="password" name="pin" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="current-password" ${pwStyle}></label>
+     <button class="btn pri" type="submit">Sign in</button>
+     <p class="sm muted" style="margin:0">Angela gives you your PIN. Don't have one, or forgot it? Ask Angela.</p></div></form>`;
   $('#tabs').innerHTML = ''; $('#btm').innerHTML = ''; $('#who').innerHTML = ''; $('#bell').hidden = true;
   $('#app').innerHTML = head + note + form;
 }
-const authErr = e => ({'auth/invalid-credential':'Email or password is incorrect.','auth/wrong-password':'Email or password is incorrect.','auth/user-not-found':'No account with that email.',
-  'auth/email-already-in-use':'An account with that email already exists. Sign in instead.','auth/weak-password':'Use a password of at least 8 characters.',
-  'auth/invalid-email':'Check the email address.','auth/too-many-requests':'Too many tries. Wait a few minutes and try again.'}[e?.code] || 'Something went wrong. Please try again.');
+const authErr = e => ({'auth/invalid-credential':'That code is incorrect.','auth/wrong-password':'That code is incorrect.','auth/user-not-found':'That code is incorrect.',
+  'auth/email-already-in-use':'That code is already set up. Sign in with it instead.','auth/weak-password':'Use at least 8 characters.',
+  'auth/operation-not-allowed':'Sign-in is turned off in Firebase (Authentication → Sign-in method → Email/Password).',
+  'auth/network-request-failed':'No connection. Check your internet and try again.','auth/too-many-requests':'Too many tries. Wait a few minutes and try again.'}[e?.code] || 'Something went wrong. Please try again.');
 document.addEventListener('click', e => { const a = e.target.closest('[data-authview]'); if (!a) return; e.preventDefault(); authView = a.dataset.authview; vAuth(); });
 document.addEventListener('submit', async e => {
   const f = e.target, kind = f.dataset.auth; if (!kind) return; e.preventDefault();
   const v = Object.fromEntries(new FormData(f)), btn = f.querySelector('button[type=submit]'); btn.disabled = true;
   try {
-    if (kind === 'signin') await signInWithEmailAndPassword(auth, String(v.email).trim(), v.pw);
-    if (kind === 'reset') { await sendPasswordResetEmail(auth, String(v.email).trim()); authView = 'signin'; vAuth({t:'Check your email', s:'We sent a link to reset your password.'}); return; }
-    if (kind === 'signup') {
-      const code = String(v.code || '').trim().toUpperCase();
-      if (ROLE === 'student' && !/^[A-Z0-9]{4,10}$/.test(code)) { btn.disabled = false; return toast('Check the invite code and try again.'); }
-      pendingJoin = ROLE === 'student' ? {code, name: String(v.name).trim()} : null;
-      const cred = await createUserWithEmailAndPassword(auth, String(v.email).trim(), v.pw);
-      if (v.name) updateProfile(cred.user, {displayName: String(v.name).trim()}).catch(() => {});
-      if (ROLE === 'coordinator') await sendEmailVerification(cred.user).catch(() => {});
+    if (kind === 'coord') {
+      let last;
+      for (const c of COORDINATORS) { try { await signInWithEmailAndPassword(auth, c.email, String(v.code)); return; } catch (err) { last = err; if (err?.code === 'auth/too-many-requests' || err?.code === 'auth/network-request-failed') break; } }
+      throw last;
+    }
+    if (kind === 'setup') {
+      const c = COORDINATORS[+v.who]; if (!c) throw {};
+      if (String(v.code).length < 8) { btn.disabled = false; return toast('Use at least 8 characters.'); }
+      if (v.code !== v.code2) { btn.disabled = false; return toast('The two codes don\'t match.'); }
+      try { await createUserWithEmailAndPassword(auth, c.email, String(v.code)); }
+      catch (err) { if (err?.code === 'auth/email-already-in-use') { authView = 'signin'; vAuth({cls:'warn', t:`${c.name}'s code is already set up`, s:'Sign in with that code. To change it, sign in and go to More → Change my code.'}); return; } throw err; }
+      return;
+    }
+    if (kind === 'student') {
+      const sid = normId(v.sid), pin = String(v.pin).trim();
+      if (sid.length < 3 || !/^\d{6}$/.test(pin)) { btn.disabled = false; return toast('Enter your student ID and 6-digit PIN.'); }
+      try { await signInWithEmailAndPassword(auth, studentEmail(sid, pin), studentPw(sid, pin)); }
+      catch (err) { if (['auth/invalid-credential','auth/wrong-password','auth/user-not-found','auth/invalid-email'].includes(err?.code)) { btn.disabled = false; return toast('Student ID or PIN is incorrect. Check with Angela.'); } throw err; }
     }
   } catch (err) { console.warn(err); toast(authErr(err)); btn.disabled = false; }
 });
-let pendingJoin = null;
 
 /* ---------------- starter content ---------------- */
 async function importStarter(file){
@@ -859,20 +917,26 @@ async function importStarter(file){
 
 /* ---------------- boot ---------------- */
 let started = false;
+const stop = (h, p) => { $('#app').innerHTML = `<div class="card empty"><h2>${h}</h2><p>${p}</p><button class="btn" type="button" data-act="signout">Sign out</button></div>`; };
 onAuthStateChanged(auth, async user => {
   if (!user) { if (started) location.reload(); vAuth(); return; }
+  if (started) return;
+  S.db = FDB; S.uid = user.uid; S.dl = FB.dl;
   if (ROLE === 'coordinator') {
-    if (!isCoordinator(user)) { $('#app').innerHTML = `<div class="card empty"><h2>This account doesn't have coordinator access</h2><p>Signed in as ${esc(user.email)}. Students use <a href="/clinical/">anespilot.com/clinical</a>.</p><button class="btn" type="button" data-act="signout">Sign out</button></div>`; return; }
-    if (!user.emailVerified) { await user.reload().catch(()=>{}); if (!auth.currentUser.emailVerified) { $('#app').innerHTML = `<div class="card empty"><h2>Verify your email</h2><p>We sent a link to ${esc(user.email)}. Open it, then reload this page.</p><div class="row" style="justify-content:center"><button class="btn" type="button" id="reVerify">Send the link again</button><button class="btn pri" type="button" onclick="location.reload()">I've verified, reload</button></div></div>`; $('#reVerify').onclick = () => sendEmailVerification(auth.currentUser).then(() => toast('Sent')).catch(() => toast('Please wait a minute and try again.')); return; } }
-    await user.getIdToken(true);
+    if (!isCoordinator(user)) return stop('This isn\'t a coordinator account', 'Students sign in at <a href="/clinical/">anespilot.com/clinical</a>.');
+  } else {
+    if (isCoordinator(user)) return stop('This is a coordinator account', 'Coordinators use their own sign-in page.');
+    let m = null;
+    try { m = snapData(await S.db.doc('members/' + user.uid).get()); } catch (e) {}
+    if (!m) return stop('Your access has been turned off', 'Ask Angela to add you again. She\'ll give you a new PIN.');
+    try { const p = await S.db.doc('people/' + user.uid).get(); if (!p.exists) await save('people/' + user.uid, {name: m.name, studentId: m.studentId, joinedAt: Date.now(), seen: {}}); }
+    catch (e) { console.error(e); return stop('Something went wrong signing you in', 'Reload the page to try again.'); }
   }
-  if (started) return; started = true;
+  started = true;
   $('#bell').hidden = false;
   $('#app').innerHTML = '<div class="empty"><h2>Opening your clinical binder…</h2></div>';
-  S.db = FDB; S.uid = user.uid; S.dl = FB.dl;
   S.assets = FB.assets(user.uid, () => S.mode === 'admin' ? 'forms' : 'students/' + S.uid);
   S.admin = ROLE === 'coordinator'; S.mode = S.admin ? 'admin' : 'student';
-  if (pendingJoin) { try { await save('people/' + S.uid, {code: pendingJoin.code, name: pendingJoin.name, joinedAt: Date.now(), seen: {}}); } catch(e) { toast('That invite code wasn\'t found. Enter it again below.'); } pendingJoin = null; }
   try {
     await loadContent();
     if (S.admin) await startAdmin(); else startMine();
