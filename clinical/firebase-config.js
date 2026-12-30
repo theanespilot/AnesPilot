@@ -9,5 +9,11 @@ export const firebaseConfig = {
   appId: "1:21679944021:web:9b032b05e7d099cef37fdc",
   measurementId: "G-Z9JCN0DM3T"
 };
-// Emails that get the coordinator view. Must match the list in firestore.rules and storage.rules.
-export const COORDINATOR_EMAILS = ["amauricio@westminsteru.edu", "andrew.jf.hape@gmail.com"];
+// Coordinator sign-in slots. Each person signs in with a personal code only; the email below is an internal
+// account name that is never shown or emailed. Must match the list in firestore.rules and storage.rules.
+export const COORDINATORS = [
+  {name: "Angela", email: "angela@coordinator.anespilot.com"},
+  {name: "Andrew (testing)", email: "andrew@coordinator.anespilot.com"}
+];
+// Internal account names for students (student ID + PIN). Never emailed.
+export const STUDENT_DOMAIN = "students.anespilot.com";
